@@ -11,6 +11,7 @@ import { Config } from "@/config/config"
 import { MCP } from "../mcp"
 import { Skill } from "../skill"
 import { localReviewCommand, localReviewUncommittedCommand } from "@/kilocode/review/command" // kilocode_change
+import { goalCommand, subgoalCommand } from "@/kilocode/goal/command" // kilocode_change - goal feature
 import { makeRuntime } from "@/effect/run-service" // kilocode_change
 import PROMPT_INITIALIZE from "./template/initialize.txt"
 import PROMPT_REVIEW from "./template/review.txt"
@@ -109,6 +110,8 @@ export const layer = Layer.effect(
       // kilocode_change start
       commands[Default.LOCAL_REVIEW] = localReviewCommand()
       commands[Default.LOCAL_REVIEW_UNCOMMITTED] = localReviewUncommittedCommand()
+      commands["goal"] = goalCommand()
+      commands["subgoal"] = subgoalCommand()
       // kilocode_change end
 
       for (const [name, command] of Object.entries(cfg.command ?? {})) {

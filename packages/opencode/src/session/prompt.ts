@@ -8,6 +8,8 @@ import { KiloCostPropagation } from "@/kilocode/session/cost-propagation" // kil
 import { KiloSessionProcessor } from "@/kilocode/session/processor" // kilocode_change
 import { Suggestion } from "@/kilocode/suggestion" // kilocode_change
 import { Question } from "@/question" // kilocode_change
+import { GoalManager } from "@/kilocode/goal/index" // kilocode_change - goal feature
+import { GoalStore } from "@/kilocode/goal/store" // kilocode_change - goal feature
 import * as EffectZod from "@/util/effect-zod"
 import { SessionID, MessageID, PartID } from "./schema"
 import { MessageV2 } from "./message-v2"
@@ -53,7 +55,7 @@ import { AppFileSystem } from "@opencode-ai/core/filesystem"
 import { Truncate } from "@/tool/truncate"
 import { decodeDataUrl } from "@/util/data-url"
 import { Process } from "@/util/process"
-import { Cause, Effect, Exit, Latch, Layer, Option, Scope, Context, Schema, Types } from "effect"
+import { Cause, Effect, Exit, Fiber, Latch, Layer, Option, Scope, Context, Schema, Types } from "effect"
 import { zod } from "@/util/effect-zod"
 import { withStatics } from "@/util/schema"
 import * as EffectLogger from "@opencode-ai/core/effect/logger"
@@ -1420,6 +1422,14 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         // kilocode_change start - persist queued prompts immediately while serializing each follow-up loop
         yield* KiloSessionPrompt.recoverDanglingAssistant({ sessionID: input.sessionID, status, sessions })
         yield* KiloSessionPrompt.recoverProviderFinishError({ sessionID: input.sessionID, status, sessions })
+        // kilocode_change — cancel in-flight goal loop when a real user message arrives
+        // Continuation prompts carry a pendingContinuation marker; user messages do not.
+        const isGoalCont = yield* Effect.promise(() =>
+          GoalManager.isPendingContinuation(input.sessionID),
+        )
+        if (!isGoalCont) {
+          yield* cancelGoalLoop(input.sessionID)
+        }
         const message = yield* createUserMessage(input)
         yield* sessions.touch(input.sessionID)
 
@@ -1468,6 +1478,55 @@ NOTE: At any point in time through this workflow you should feel free to ask the
 
     // kilocode_change — mutable close-reason per session, set by runLoop and read by loop
     const closeReasons = new Map<string, KiloSession.CloseReason>()
+
+    // kilocode_change — goal loop fiber tracking for user-preemption support.
+    // When a real user message arrives, any in-flight goal loop fiber is
+    // cancelled so the user's message takes priority (hermes-agent behaviour).
+    const goalLoopFibers = new Map<
+      string,
+      { fiber: Fiber.Fiber<any, any> }
+    >()
+
+    const cancelGoalLoop = Effect.fn("SessionPrompt.cancelGoalLoop")(function* (
+      sessionID: SessionID,
+    ) {
+      const entry = goalLoopFibers.get(sessionID)
+      if (!entry) return
+      yield* Fiber.interrupt(entry.fiber).pipe(Effect.ignore)
+      goalLoopFibers.delete(sessionID)
+    })
+
+    const extractGoalText = (result: MessageV2.WithParts): string => {
+      return result.parts
+        .filter((p) => p.type === "text" || p.type === "reasoning")
+        .map((p: any) => p.text ?? "")
+        .join("\n")
+    }
+
+    const runGoalContinuationLoop = Effect.fn("SessionPrompt.runGoalContinuationLoop")(
+      function* (sessionID: SessionID, firstPrompt: string) {
+        let currentPrompt = firstPrompt
+        while (true) {
+          const response = yield* prompt({
+            sessionID,
+            parts: [{ type: "text", text: currentPrompt }],
+          })
+
+          const text = extractGoalText(response)
+          if (text && text.trim().length > 20) {
+            const goalResult = yield* Effect.promise(() =>
+              GoalManager.evaluateAfterTurn(sessionID, text, false),
+            )
+            if (!goalResult.shouldContinue || !goalResult.continuationPrompt) break
+            currentPrompt = goalResult.continuationPrompt
+            yield* Effect.promise(() => GoalManager.setPendingContinuation(sessionID))
+          } else {
+            break
+          }
+        }
+        goalLoopFibers.delete(sessionID)
+      },
+    )
 
     const runLoop: (sessionID: SessionID) => Effect.Effect<MessageV2.WithParts> = Effect.fn("SessionPrompt.run")(
       function* (sessionID: SessionID) {
@@ -1845,7 +1904,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
       yield* KiloSessionPrompt.recoverDanglingAssistant({ sessionID: input.sessionID, status, sessions })
       yield* KiloSessionPrompt.recoverProviderFinishError({ sessionID: input.sessionID, status, sessions })
       yield* bus.publish(KiloSession.Event.TurnOpen, { sessionID: input.sessionID })
-      return yield* Effect.onExit(
+      const result = yield* Effect.onExit(
         state.ensureRunning(input.sessionID, lastAssistant(input.sessionID), runLoop(input.sessionID)),
         Effect.fnUntraced(function* (exit) {
           yield* bus.publish(KiloSession.Event.TurnClose, {
@@ -1858,7 +1917,36 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           })
         }),
       )
+
+      // kilocode_change - goal post-turn continuation (fiber-based, hermes-compatible)
+      const goalState = yield* Effect.promise(() => GoalManager.get(input.sessionID))
+      if (goalState && goalState.status === "active") {
+        const wasContinuation = yield* Effect.promise(() =>
+          GoalManager.consumeContinuationMarker(input.sessionID),
+        )
+        if (wasContinuation) return result // Continuation turns handled by goal loop fiber
+
+        // User-initiated turn — evaluate the goal and fork a continuation fiber
+        const text = extractGoalText(result)
+        if (text && text.trim().length > 20) {
+          const goalResult = yield* Effect.promise(() =>
+            GoalManager.evaluateAfterTurn(input.sessionID, text, true),
+          )
+          if (goalResult.shouldContinue && goalResult.continuationPrompt) {
+            yield* Effect.promise(() =>
+              GoalManager.setPendingContinuation(input.sessionID),
+            )
+            const fiber = yield* runGoalContinuationLoop(
+              input.sessionID,
+              goalResult.continuationPrompt,
+            ).pipe(Effect.forkIn(scope))
+            goalLoopFibers.set(input.sessionID, { fiber })
+          }
+        }
+      }
       // kilocode_change end
+
+      return result
     })
 
     const shell: (input: ShellInput) => Effect.Effect<MessageV2.WithParts> = Effect.fn("SessionPrompt.shell")(
